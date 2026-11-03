@@ -36,4 +36,18 @@ if [ -d "device/nothing/Metroid/patches" ]; then
             patch -d system/core -p1 -N -r - < device/nothing/Metroid/patches/system_core_fastbootd.patch >/dev/null 2>&1
         fi
     fi
+    if [ -f "device/nothing/Metroid/patches/system_libvintf.patch" ] && [ -d "system/libvintf" ]; then
+        patch -d system/libvintf -p1 -N -r - --dry-run < device/nothing/Metroid/patches/system_libvintf.patch >/dev/null 2>&1
+        if [ $? -eq 0 ]; then
+            echo "-- Applying system/libvintf patches for Nothing OS 5.0 VINTF parsing..."
+            patch -d system/libvintf -p1 -N -r - < device/nothing/Metroid/patches/system_libvintf.patch >/dev/null 2>&1
+        fi
+    fi
+    if [ -f "device/nothing/Metroid/patches/system_security.patch" ] && [ -d "system/security" ]; then
+        patch -d system/security -p1 -N -r - --dry-run < device/nothing/Metroid/patches/system_security.patch >/dev/null 2>&1
+        if [ $? -eq 0 ]; then
+            echo "-- Applying system/security patches for Keystore2 stability..."
+            patch -d system/security -p1 -N -r - < device/nothing/Metroid/patches/system_security.patch >/dev/null 2>&1
+        fi
+    fi
 fi
