@@ -1,5 +1,5 @@
 diff --git a/Android.mk b/Android.mk
-index d35090d9..7e53bc95 100755
+index ead7dee3..52febc8f 100755
 --- a/Android.mk
 +++ b/Android.mk
 @@ -160,9 +160,11 @@ endif
@@ -17,6 +17,19 @@ index d35090d9..7e53bc95 100755
  endif
  
  ifeq ($(PRODUCT_USE_DYNAMIC_PARTITIONS),true)
+diff --git a/data.cpp b/data.cpp
+index 25b883e7..9fe8e6b6 100755
+--- a/data.cpp
++++ b/data.cpp
+@@ -404,6 +404,8 @@ int DataManager::SaveValues()
+   pthread_mutex_unlock(&m_valuesLock);
+ 
+   tw_set_default_metadata(mBackingFile.c_str());
++  // f2fs drops unsynced writes on a forced restart; this also covers the theme files.
++  sync();
+   LOGINFO("Saved settings file values to '%s'\n", mBackingFile.c_str());
+ #endif // ifdef TW_OEM_BUILD
+   return 0;
 diff --git a/etc/init.rc b/etc/init.rc
 index 5c13ef74..6259b3fe 100644
 --- a/etc/init.rc
@@ -221,7 +234,7 @@ index ede99946..40e20c7e 100755
  				PartitionManager.Unlock_Block_Partitions();
  				PartitionManager.Update_System_Details();
 diff --git a/partition.cpp b/partition.cpp
-index 132e89e8..52f116b1 100644
+index ef691b53..7073e007 100644
 --- a/partition.cpp
 +++ b/partition.cpp
 @@ -1803,9 +1803,21 @@ bool TWPartition::UnMount(bool Display_Error, int flags) {
