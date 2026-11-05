@@ -120,4 +120,14 @@ if [ -d "device/nothing/Metroid/patches" ]; then
         echo "-- Applying system/core patches for Fastbootd USB stability & A/B slot fallback..."
         patch -d system/core -p1 -N -r - < device/nothing/Metroid/patches/system_core_fastbootd.patch >/dev/null 2>&1
     fi
+    patch -d system/update_engine -p1 -N -r - --dry-run < device/nothing/Metroid/patches/system_update_engine.patch >/dev/null 2>&1
+    if [ $? -eq 0 ]; then
+        echo "-- Applying system/update_engine patches for the AIDL boot control HAL..."
+        patch -d system/update_engine -p1 -N -r - < device/nothing/Metroid/patches/system_update_engine.patch >/dev/null 2>&1
+    fi
+    patch -d system/core -p1 -N -r - --dry-run < device/nothing/Metroid/patches/system_core_libsnapshot.patch >/dev/null 2>&1
+    if [ $? -eq 0 ]; then
+        echo "-- Applying system/core patches for libsnapshot on the AIDL boot control HAL..."
+        patch -d system/core -p1 -N -r - < device/nothing/Metroid/patches/system_core_libsnapshot.patch >/dev/null 2>&1
+    fi
 fi

@@ -1,0 +1,116 @@
+diff --git a/fs_mgr/libsnapshot/device_info.cpp b/fs_mgr/libsnapshot/device_info.cpp
+index d703218..875da1e 100644
+--- a/fs_mgr/libsnapshot/device_info.cpp
++++ b/fs_mgr/libsnapshot/device_info.cpp
+@@ -14,6 +14,9 @@
+ 
+ #include "device_info.h"
+ 
++#include <dlfcn.h>
++#include <string.h>
++
+ #include <android-base/logging.h>
+ #include <fs_mgr.h>
+ #include <fs_mgr_overlayfs.h>
+@@ -30,6 +33,83 @@ using android::hardware::boot::V1_0::CommandResult;
+ using namespace std::chrono_literals;
+ using namespace std::string_literals;
+ 
++#ifdef LIBSNAPSHOT_USE_HAL
++// The stock firmware only ships the AIDL boot HAL; reach it through libbinder_ndk's C API.
++static bool AidlBootControlCommand(uint32_t code, int32_t arg) {
++    void* ndk = dlopen("libbinder_ndk.so", RTLD_NOW);
++    if (!ndk) {
++        LOG(ERROR) << "Unable to load libbinder_ndk: " << dlerror();
++        return false;
++    }
++    auto getService = reinterpret_cast<void* (*)(const char*)>(
++            dlsym(ndk, "AServiceManager_getService"));
++    auto defineClass = reinterpret_cast<void* (*)(const char*, void* (*)(void*), void (*)(void*),
++                                                   int32_t (*)(void*, uint32_t, const void*, void*))>(
++            dlsym(ndk, "AIBinder_Class_define"));
++    auto associateClass =
++            reinterpret_cast<bool (*)(void*, const void*)>(dlsym(ndk, "AIBinder_associateClass"));
++    auto getClass = reinterpret_cast<const void* (*)(void*)>(dlsym(ndk, "AIBinder_getClass"));
++    auto getDescriptor = reinterpret_cast<const char* (*)(const void*)>(
++            dlsym(ndk, "AIBinder_Class_getDescriptor"));
++    auto prepare = reinterpret_cast<int32_t (*)(void*, void**)>(
++            dlsym(ndk, "AIBinder_prepareTransaction"));
++    auto writeInt32 = reinterpret_cast<int32_t (*)(void*, int32_t)>(dlsym(ndk, "AParcel_writeInt32"));
++    auto transact = reinterpret_cast<int32_t (*)(void*, uint32_t, void**, void**, uint32_t)>(
++            dlsym(ndk, "AIBinder_transact"));
++    auto readStatus = reinterpret_cast<int32_t (*)(const void*, void**)>(
++            dlsym(ndk, "AParcel_readStatusHeader"));
++    auto statusOk = reinterpret_cast<bool (*)(const void*)>(dlsym(ndk, "AStatus_isOk"));
++    auto statusDelete = reinterpret_cast<void (*)(void*)>(dlsym(ndk, "AStatus_delete"));
++    auto parcelDelete = reinterpret_cast<void (*)(void*)>(dlsym(ndk, "AParcel_delete"));
++    auto decStrong = reinterpret_cast<void (*)(void*)>(dlsym(ndk, "AIBinder_decStrong"));
++    if (!getService || !defineClass || !associateClass || !getClass || !getDescriptor || !prepare ||
++        !writeInt32 || !transact || !readStatus || !statusOk || !statusDelete || !parcelDelete ||
++        !decStrong) {
++        LOG(ERROR) << "libbinder_ndk is missing symbols";
++        return false;
++    }
++
++    void* binder = getService("android.hardware.boot.IBootControl/default");
++    if (!binder) {
++        LOG(ERROR) << "AIDL boot control HAL not registered";
++        return false;
++    }
++    static constexpr char kDescriptor[] = "android.hardware.boot.IBootControl";
++    static void* clazz = defineClass(
++            kDescriptor, [](void* args) { return args; }, [](void*) {},
++            [](void*, uint32_t, const void*, void*) -> int32_t { return -1; });
++    // update_engine may already have tagged this process's proxy with its own class object.
++    const void* current = getClass(binder);
++    bool associated = associateClass(binder, clazz) ||
++                      (current && strcmp(getDescriptor(current), kDescriptor) == 0);
++    void* in = nullptr;
++    void* out = nullptr;
++    int32_t rc = 0;
++    bool ok = false;
++    if (!associated) {
++        LOG(ERROR) << "AIDL boot control HAL has an unexpected descriptor";
++    } else if ((rc = prepare(binder, &in)) != 0 || (rc = writeInt32(in, arg)) != 0 ||
++               (rc = transact(binder, code, &in, &out, 0)) != 0) {
++        LOG(ERROR) << "AIDL boot control transaction " << code << " failed: " << rc;
++    } else {
++        void* status = nullptr;
++        ok = readStatus(out, &status) == 0 && statusOk(status);
++        if (!ok) {
++            LOG(ERROR) << "AIDL boot control transaction " << code << " returned an error";
++        }
++        if (status) statusDelete(status);
++    }
++    if (in) parcelDelete(in);
++    if (out) parcelDelete(out);
++    decStrong(binder);
++    return ok;
++}
++
++// Transaction codes, in IBootControl.aidl declaration order.
++static constexpr uint32_t kAidlSetSlotAsUnbootable = 1 /* FIRST_CALL_TRANSACTION */ + 9;
++static constexpr uint32_t kAidlSetSnapshotMergeStatus = 1 + 10;
++#endif
++
+ constexpr bool kIsRecovery = true;
+ 
+ std::string DeviceInfo::GetMetadataDir() const {
+@@ -77,7 +157,7 @@ bool DeviceInfo::EnsureBootHal() {
+ bool DeviceInfo::SetBootControlMergeStatus([[maybe_unused]] MergeStatus status) {
+ #ifdef LIBSNAPSHOT_USE_HAL
+     if (!EnsureBootHal()) {
+-        return false;
++        return AidlBootControlCommand(kAidlSetSnapshotMergeStatus, static_cast<int32_t>(status));
+     }
+     if (!boot_control_->setSnapshotMergeStatus(status)) {
+         LOG(ERROR) << "Unable to set the snapshot merge status";
+@@ -101,7 +181,7 @@ bool DeviceInfo::IsFirstStageInit() const {
+ bool DeviceInfo::SetSlotAsUnbootable([[maybe_unused]] unsigned int slot) {
+ #ifdef LIBSNAPSHOT_USE_HAL
+     if (!EnsureBootHal()) {
+-        return false;
++        return AidlBootControlCommand(kAidlSetSlotAsUnbootable, static_cast<int32_t>(slot));
+     }
+ 
+     CommandResult result = {};

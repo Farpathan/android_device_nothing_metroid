@@ -1,0 +1,351 @@
+diff --git a/aosp/boot_control_android.cc b/aosp/boot_control_android.cc
+index c1ac0d4..9c470df 100644
+--- a/aosp/boot_control_android.cc
++++ b/aosp/boot_control_android.cc
+@@ -16,6 +16,9 @@
+ 
+ #include "update_engine/aosp/boot_control_android.h"
+ 
++#include <dlfcn.h>
++#include <string.h>
++
+ #include <memory>
+ #include <utility>
+ #include <vector>
+@@ -45,6 +48,179 @@ auto StoreResultCallback(CommandResult* dest) {
+ 
+ namespace chromeos_update_engine {
+ 
++// libbinder_ndk has no recovery variant to link against, so use its C API via dlopen.
++class AidlBootControl {
++ public:
++  // Transaction codes, in IBootControl.aidl declaration order.
++  enum Code : uint32_t {
++    kGetCurrentSlot = 1 /* FIRST_CALL_TRANSACTION */ + 1,
++    kGetNumberSlots = 1 + 2,
++    kIsSlotBootable = 1 + 5,
++    kIsSlotMarkedSuccessful = 1 + 6,
++    kMarkBootSuccessful = 1 + 7,
++    kSetActiveBootSlot = 1 + 8,
++    kSetSlotAsUnbootable = 1 + 9,
++  };
++
++  static std::unique_ptr<AidlBootControl> Connect() {
++    auto aidl = std::unique_ptr<AidlBootControl>(new AidlBootControl());
++    if (!aidl->Load()) {
++      return nullptr;
++    }
++    return aidl;
++  }
++
++  ~AidlBootControl() {
++    if (binder_) {
++      dec_strong_(binder_);
++    }
++  }
++
++  bool GetInt(Code code, int32_t* value) {
++    void* reply = nullptr;
++    bool ok = Transact(code, nullptr, &reply) && read_int32_(reply, value) == 0;
++    if (reply) {
++      parcel_delete_(reply);
++    }
++    return ok;
++  }
++
++  bool GetBool(Code code, int32_t slot, bool* value) {
++    void* reply = nullptr;
++    bool ok = Transact(code, &slot, &reply) && read_bool_(reply, value) == 0;
++    if (reply) {
++      parcel_delete_(reply);
++    }
++    return ok;
++  }
++
++  bool Command(Code code, const int32_t* slot) {
++    void* reply = nullptr;
++    bool ok = Transact(code, slot, &reply);
++    if (reply) {
++      parcel_delete_(reply);
++    }
++    return ok;
++  }
++
++ private:
++  AidlBootControl() = default;
++
++  template <typename T>
++  bool Sym(void* lib, const char* name, T* fn) {
++    *fn = reinterpret_cast<T>(dlsym(lib, name));
++    if (!*fn) {
++      LOG(ERROR) << "libbinder_ndk is missing " << name;
++    }
++    return *fn != nullptr;
++  }
++
++  bool Load() {
++    void* ndk = dlopen("libbinder_ndk.so", RTLD_NOW);
++    if (!ndk) {
++      LOG(ERROR) << "Unable to load libbinder_ndk: " << dlerror();
++      return false;
++    }
++    void* (*get_service)(const char*);
++    void* (*define_class)(const char*,
++                          void* (*)(void*),
++                          void (*)(void*),
++                          int32_t (*)(void*, uint32_t, const void*, void*));
++    bool (*associate_class)(void*, const void*);
++    const void* (*get_class)(void*);
++    const char* (*get_descriptor)(const void*);
++    if (!Sym(ndk, "AServiceManager_getService", &get_service) ||
++        !Sym(ndk, "AIBinder_Class_define", &define_class) ||
++        !Sym(ndk, "AIBinder_associateClass", &associate_class) ||
++        !Sym(ndk, "AIBinder_getClass", &get_class) ||
++        !Sym(ndk, "AIBinder_Class_getDescriptor", &get_descriptor) ||
++        !Sym(ndk, "AIBinder_prepareTransaction", &prepare_) ||
++        !Sym(ndk, "AIBinder_transact", &transact_) ||
++        !Sym(ndk, "AIBinder_decStrong", &dec_strong_) ||
++        !Sym(ndk, "AParcel_writeInt32", &write_int32_) ||
++        !Sym(ndk, "AParcel_readInt32", &read_int32_) ||
++        !Sym(ndk, "AParcel_readBool", &read_bool_) ||
++        !Sym(ndk, "AParcel_readStatusHeader", &read_status_) ||
++        !Sym(ndk, "AParcel_delete", &parcel_delete_) ||
++        !Sym(ndk, "AStatus_isOk", &status_ok_) ||
++        !Sym(ndk, "AStatus_getExceptionCode", &status_exception_) ||
++        !Sym(ndk, "AStatus_getServiceSpecificError", &status_specific_) ||
++        !Sym(ndk, "AStatus_delete", &status_delete_)) {
++      return false;
++    }
++
++    binder_ = get_service("android.hardware.boot.IBootControl/default");
++    if (!binder_) {
++      LOG(ERROR) << "AIDL boot control HAL not registered.";
++      return false;
++    }
++    static constexpr char kDescriptor[] = "android.hardware.boot.IBootControl";
++    static void* clazz = define_class(
++        kDescriptor,
++        [](void* args) { return args; },
++        [](void*) {},
++        [](void*, uint32_t, const void*, void*) -> int32_t { return -1; });
++    // libsnapshot may already have tagged this process's proxy with its own class object.
++    const void* current = get_class(binder_);
++    if (!associate_class(binder_, clazz) &&
++        !(current && strcmp(get_descriptor(current), kDescriptor) == 0)) {
++      LOG(ERROR) << "AIDL boot control HAL has an unexpected descriptor.";
++      return false;
++    }
++    return true;
++  }
++
++  bool Transact(Code code, const int32_t* arg, void** reply) {
++    void* in = nullptr;
++    int32_t rc = prepare_(binder_, &in);
++    if (rc == 0 && arg) {
++      rc = write_int32_(in, *arg);
++    }
++    if (rc == 0) {
++      rc = transact_(binder_, code, &in, reply, 0);
++    }
++    if (rc != 0) {
++      if (in) {
++        parcel_delete_(in);
++      }
++      LOG(ERROR) << "AIDL boot control transaction " << code
++                 << " failed: " << rc;
++      return false;
++    }
++    void* status = nullptr;
++    rc = read_status_(*reply, &status);
++    bool ok = rc == 0 && status_ok_(status);
++    if (!ok) {
++      LOG(ERROR) << "AIDL boot control transaction " << code
++                 << " returned rc " << rc << ", exception "
++                 << (status ? status_exception_(status) : 0)
++                 << ", service error "
++                 << (status ? status_specific_(status) : 0);
++    }
++    if (status) {
++      status_delete_(status);
++    }
++    return ok;
++  }
++
++  void* binder_ = nullptr;
++  int32_t (*prepare_)(void*, void**);
++  int32_t (*transact_)(void*, uint32_t, void**, void**, uint32_t);
++  void (*dec_strong_)(void*);
++  int32_t (*write_int32_)(void*, int32_t);
++  int32_t (*read_int32_)(const void*, int32_t*);
++  int32_t (*read_bool_)(const void*, bool*);
++  int32_t (*read_status_)(const void*, void**);
++  void (*parcel_delete_)(void*);
++  bool (*status_ok_)(const void*);
++  int32_t (*status_exception_)(const void*);
++  int32_t (*status_specific_)(const void*);
++  void (*status_delete_)(void*);
++};
++
++BootControlAndroid::BootControlAndroid() = default;
++BootControlAndroid::~BootControlAndroid() = default;
++
+ namespace boot_control {
+ 
+ // Factory defined in boot_control.h.
+@@ -60,13 +236,18 @@ std::unique_ptr<BootControlInterface> CreateBootControl() {
+ 
+ bool BootControlAndroid::Init() {
+   module_ = IBootControl::getService();
+-  if (module_ == nullptr) {
+-    LOG(ERROR) << "Error getting bootctrl HIDL module.";
+-    return false;
++  if (module_ != nullptr) {
++    LOG(INFO) << "Loaded boot control hidl hal.";
++  } else {
++    LOG(WARNING) << "Error getting bootctrl HIDL module, trying AIDL.";
++    aidl_ = AidlBootControl::Connect();
++    if (aidl_ == nullptr) {
++      LOG(ERROR) << "Error getting bootctrl AIDL module.";
++      return false;
++    }
++    LOG(INFO) << "Loaded boot control aidl hal.";
+   }
+ 
+-  LOG(INFO) << "Loaded boot control hidl hal.";
+-
+   dynamic_control_ =
+       std::make_unique<DynamicPartitionControlAndroid>(GetCurrentSlot());
+ 
+@@ -74,10 +255,19 @@ bool BootControlAndroid::Init() {
+ }
+ 
+ unsigned int BootControlAndroid::GetNumSlots() const {
++  if (aidl_) {
++    int32_t slots = 0;
++    return aidl_->GetInt(AidlBootControl::kGetNumberSlots, &slots) ? slots : 0;
++  }
+   return module_->getNumberSlots();
+ }
+ 
+ BootControlInterface::Slot BootControlAndroid::GetCurrentSlot() const {
++  if (aidl_) {
++    int32_t slot = 0;
++    return aidl_->GetInt(AidlBootControl::kGetCurrentSlot, &slot) ? slot
++                                                                  : kInvalidSlot;
++  }
+   return module_->getCurrentSlot();
+ }
+ 
+@@ -102,6 +292,12 @@ bool BootControlAndroid::GetPartitionDevice(const string& partition_name,
+ }
+ 
+ bool BootControlAndroid::IsSlotBootable(Slot slot) const {
++  if (aidl_) {
++    bool bootable = false;
++    return aidl_->GetBool(
++               AidlBootControl::kIsSlotBootable, slot, &bootable) &&
++           bootable;
++  }
+   Return<BoolResult> ret = module_->isSlotBootable(slot);
+   if (!ret.isOk()) {
+     LOG(ERROR) << "Unable to determine if slot " << SlotName(slot)
+@@ -116,6 +312,10 @@ bool BootControlAndroid::IsSlotBootable(Slot slot) const {
+ }
+ 
+ bool BootControlAndroid::MarkSlotUnbootable(Slot slot) {
++  if (aidl_) {
++    int32_t arg = slot;
++    return aidl_->Command(AidlBootControl::kSetSlotAsUnbootable, &arg);
++  }
+   CommandResult result;
+   auto ret = module_->setSlotAsUnbootable(slot, StoreResultCallback(&result));
+   if (!ret.isOk()) {
+@@ -131,6 +331,10 @@ bool BootControlAndroid::MarkSlotUnbootable(Slot slot) {
+ }
+ 
+ bool BootControlAndroid::SetActiveBootSlot(Slot slot) {
++  if (aidl_) {
++    int32_t arg = slot;
++    return aidl_->Command(AidlBootControl::kSetActiveBootSlot, &arg);
++  }
+   CommandResult result;
+   auto ret = module_->setActiveBootSlot(slot, StoreResultCallback(&result));
+   if (!ret.isOk()) {
+@@ -147,6 +351,12 @@ bool BootControlAndroid::SetActiveBootSlot(Slot slot) {
+ 
+ bool BootControlAndroid::MarkBootSuccessfulAsync(
+     base::Callback<void(bool)> callback) {
++  if (aidl_) {
++    bool success = aidl_->Command(AidlBootControl::kMarkBootSuccessful, nullptr);
++    return brillo::MessageLoop::current()->PostTask(
++               FROM_HERE, base::Bind(callback, success)) !=
++           brillo::MessageLoop::kTaskIdNull;
++  }
+   CommandResult result;
+   auto ret = module_->markBootSuccessful(StoreResultCallback(&result));
+   if (!ret.isOk()) {
+@@ -163,6 +373,12 @@ bool BootControlAndroid::MarkBootSuccessfulAsync(
+ 
+ bool BootControlAndroid::IsSlotMarkedSuccessful(
+     BootControlInterface::Slot slot) const {
++  if (aidl_) {
++    bool successful = false;
++    return aidl_->GetBool(
++               AidlBootControl::kIsSlotMarkedSuccessful, slot, &successful) &&
++           successful;
++  }
+   Return<BoolResult> ret = module_->isSlotMarkedSuccessful(slot);
+   CommandResult result;
+   if (!ret.isOk()) {
+diff --git a/aosp/boot_control_android.h b/aosp/boot_control_android.h
+index 926023a..baa94f5 100644
+--- a/aosp/boot_control_android.h
++++ b/aosp/boot_control_android.h
+@@ -30,12 +30,14 @@
+ 
+ namespace chromeos_update_engine {
+ 
++class AidlBootControl;
++
+ // The Android implementation of the BootControlInterface. This implementation
+ // uses the libhardware's boot_control HAL to access the bootloader.
+ class BootControlAndroid : public BootControlInterface {
+  public:
+-  BootControlAndroid() = default;
+-  ~BootControlAndroid() = default;
++  BootControlAndroid();
++  ~BootControlAndroid();
+ 
+   // Load boot_control HAL implementation using libhardware and
+   // initializes it. Returns false if an error occurred.
+@@ -66,6 +68,8 @@ class BootControlAndroid : public BootControlInterface {
+ 
+  private:
+   ::android::sp<::android::hardware::boot::V1_0::IBootControl> module_;
++  // Used when the device only ships the AIDL boot HAL.
++  std::unique_ptr<AidlBootControl> aidl_;
+   std::unique_ptr<DynamicPartitionControlAndroid> dynamic_control_;
+ 
+   friend class BootControlAndroidTest;
+diff --git a/aosp/dynamic_partition_control_android.cc b/aosp/dynamic_partition_control_android.cc
+--- a/aosp/dynamic_partition_control_android.cc
++++ b/aosp/dynamic_partition_control_android.cc
+@@ -1025,6 +1025,18 @@
+   const std::string target_suffix = SlotSuffixForSlotNumber(target_slot);
+   DeleteGroupsWithSuffix(builder, target_suffix);
+ 
++  // fastbootd's create-logical-partition puts partitions in the "default" group.
++  for (const auto& group_name : builder->ListGroups()) {
++    for (auto* partition : builder->ListPartitionsInGroup(group_name)) {
++      std::string name = partition->name();
++      if (base::EndsWith(name, target_suffix, base::CompareCase::SENSITIVE)) {
++        LOG(INFO) << "Removing partition " << name << " from group "
++                  << group_name;
++        builder->RemovePartition(name);
++      }
++    }
++  }
++
+   TEST_AND_RETURN_FALSE(
+       CheckSuperPartitionAllocatableSpace(builder, manifest, false));
+ 
